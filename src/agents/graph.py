@@ -1,114 +1,125 @@
-from langgraph.graph import StateGraph, END
-from langgraph.checkpoint.sqlite import SqliteSaver
-import os, sys
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END, StateGraph
+from langgraph.types import RetryPolicy
 
-root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../'))
-sys.path.append(root_dir)
-
-# Import State dan Nodes yang sudah dibuat
-from src.agents.state import NutriGraphState
 from src.agents.nodes import (
-    intent_node,
-    general_chat_node,
-    extraction_node,
-    clarification_node,
+    aggregate_nutrition_node,
     api_tool_node,
-    self_correction_node,
+    clarification_node,
+    extraction_node,
+    general_chat_node,
+    intent_node,
+    nutrition_tool_node,
     rag_node,
+    route_tool_calls,
+    self_correction_node,
     synthesizer_node,
-    likely_clarification_only
 )
+from src.agents.state import NutriGraphState
+from src.core.config import settings
 
-def route_intent(state: NutriGraphState):
-    """Membaca state intent dan menentukan node selanjutnya"""
-    if state.get("needs_clarification") and state.get("clarification_type") in {"item_confirmation", "item_correction"}:
-        return "extraction"
-    if state.get("needs_clarification") and state.get("clarification_type") == "meal_time":
-        return "clarification"
-    if state.get("needs_clarification") and state.get("extracted_items") and likely_clarification_only(state.get("user_input", "")):
-        return "clarification"
+NODE_RETRY = RetryPolicy(max_attempts=settings.NODE_MAX_ATTEMPTS, initial_interval=0.5)
+
+
+def route_intent(state: NutriGraphState) -> str:
+    """Menentukan cabang utama setelah intent terdeteksi.
+
+    Klarifikasi tidak lagi masuk lewat entry point: `interrupt()` membuat graph
+    di-resume langsung di node clarification.
+    """
     if state.get("intent") == "track_diet":
         return "extraction"
     return "general_chat"
 
-def route_clarification(state: NutriGraphState):
-    """Menentukan apakah workflow perlu berhenti untuk klarifikasi lanjutan."""
-    if state.get("needs_clarification"):
-        return "clarify"
-    return "analyze"
 
-def route_api_check(state: NutriGraphState):
-    """Mengevaluasi apakah perlu mencoba ulang (Self-Correction) atau lanjut."""
+def route_clarification(state: NutriGraphState) -> str:
+    """Setelah user menjawab, olah jawaban di extraction atau lanjut ke API."""
+    if state.get("needs_clarification"):
+        return "extraction"
+    return "api_tool"
+
+
+def route_api_check(state: NutriGraphState) -> str:
+    """Evaluasi apakah perlu self-correction atau lanjut ke RAG."""
     is_success = state.get("api_success", True)
-    retry_count = state.get("retry_count", 0)
-    
-    # Batasi maksimal 2 kali retry agar tidak infinite loop
+    retry_count = int(state.get("retry_count", 0) or 0)
     if not is_success and retry_count < 2:
         return "self_correction"
     return "rag"
 
-# Inisialisasi StateGraph
-workflow = StateGraph(NutriGraphState)
 
-# Daftarkan semua nodes
-workflow.add_node("intent_router", intent_node)
-workflow.add_node("general_chat", general_chat_node)
-workflow.add_node("extraction", extraction_node)
-workflow.add_node("clarification", clarification_node)
-workflow.add_node("api_tool", api_tool_node)
-workflow.add_node("self_correction", self_correction_node)
-workflow.add_node("rag", rag_node)
-workflow.add_node("synthesizer", synthesizer_node)
+def build_workflow() -> StateGraph:
+    workflow = StateGraph(NutriGraphState)
 
-workflow.set_entry_point("intent_router")
+    # Nodes
+    workflow.add_node("intent_router", intent_node, retry_policy=NODE_RETRY)
+    workflow.add_node("general_chat", general_chat_node, retry_policy=NODE_RETRY)
+    workflow.add_node("extraction", extraction_node, retry_policy=NODE_RETRY)
+    workflow.add_node("clarification", clarification_node)
+    workflow.add_node("api_tool", api_tool_node, retry_policy=NODE_RETRY)
+    workflow.add_node("nutrition_tool", nutrition_tool_node, retry_policy=NODE_RETRY)
+    workflow.add_node("aggregate", aggregate_nutrition_node, retry_policy=NODE_RETRY)
+    workflow.add_node("self_correction", self_correction_node, retry_policy=NODE_RETRY)
+    workflow.add_node("rag", rag_node, retry_policy=NODE_RETRY)
+    workflow.add_node("synthesizer", synthesizer_node, retry_policy=NODE_RETRY)
 
-# 4. Tambahkan Logika Cabang (Conditional Edges)
-workflow.add_conditional_edges(
-    "intent_router",
-    route_intent,
-    {
-        "clarification": "clarification",
-        "extraction": "extraction",
-        "general_chat": "general_chat"
-    }
-)
+    workflow.set_entry_point("intent_router")
 
-# Alur Percakapan Umum
-workflow.add_edge("general_chat", END)
+    workflow.add_conditional_edges(
+        "intent_router",
+        route_intent,
+        {
+            "extraction": "extraction",
+            "general_chat": "general_chat",
+        },
+    )
 
-# Alur Diet Tracking
-workflow.add_edge("extraction", "clarification")
+    # Percakapan umum selesai langsung.
+    workflow.add_edge("general_chat", END)
 
-workflow.add_conditional_edges(
-    "clarification",
-    route_clarification,
-    {
-        "clarify": END,
-        "analyze": "api_tool"
-    }
-)
+    # Diet tracking: extraction <-> clarification (human-in-the-loop).
+    workflow.add_edge("extraction", "clarification")
+    workflow.add_conditional_edges(
+        "clarification",
+        route_clarification,
+        {
+            "extraction": "extraction",
+            "api_tool": "api_tool",
+        },
+    )
 
-workflow.add_conditional_edges(
-    "api_tool",
-    route_api_check,
-    {
-        "self_correction": "self_correction",
-        "rag": "rag"
-    }
-)
+    # Lookup deterministik -> fan-out paralel per item (Send) -> aggregate.
+    workflow.add_conditional_edges(
+        "api_tool",
+        route_tool_calls,
+        {
+            "nutrition_tool": "nutrition_tool",
+            "aggregate": "aggregate",
+        },
+    )
+    workflow.add_edge("nutrition_tool", "aggregate")
 
-workflow.add_edge("self_correction", "extraction")
+    workflow.add_conditional_edges(
+        "aggregate",
+        route_api_check,
+        {
+            "self_correction": "self_correction",
+            "rag": "rag",
+        },
+    )
+    workflow.add_edge("self_correction", "extraction")
+    workflow.add_edge("rag", "synthesizer")
+    workflow.add_edge("synthesizer", END)
 
-workflow.add_edge("rag", "synthesizer")
-workflow.add_edge("synthesizer", END)
+    return workflow
 
-import sqlite3
 
-# Tambahkan SqliteSaver untuk persistent checkpointing
-db_dir = os.path.join(root_dir, "data", "checkpoints")
-os.makedirs(db_dir, exist_ok=True)
-db_path = os.path.join(db_dir, "checkpoints.sqlite")
+def build_graph(checkpointer=None):
+    workflow = build_workflow()
+    if checkpointer is None:
+        return workflow.compile()
+    return workflow.compile(checkpointer=checkpointer)
 
-conn = sqlite3.connect(db_path, check_same_thread=False)
-memory = SqliteSaver(conn)
-app = workflow.compile(checkpointer=memory)
+
+# Graph default untuk script/CLI. Backend memakai AsyncSqliteSaver sendiri.
+app = build_graph(InMemorySaver())

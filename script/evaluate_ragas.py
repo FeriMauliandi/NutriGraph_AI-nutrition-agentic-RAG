@@ -9,13 +9,14 @@ from unittest.mock import MagicMock
 
 # Mock missing vertexai module before importing ragas
 try:
-    import langchain_community.chat_models.vertexai
+    import langchain_community.chat_models.vertexai  # noqa: F401
 except ImportError:
     mock_module = MagicMock()
     sys.modules["langchain_community.chat_models.vertexai"] = mock_module
 
 import asyncio
-import pandas as pd
+import uuid
+
 from datasets import Dataset
 from dotenv import load_dotenv
 
@@ -23,10 +24,10 @@ from dotenv import load_dotenv
 root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '../'))
 sys.path.append(root_dir)
 
-from src.agents.graph import app
-from src.utils.embeddings import get_cached_embeddings
-from ragas import evaluate
-from ragas.metrics import (
+from src.agents.graph import app  # noqa: E402
+from src.utils.embeddings import get_cached_embeddings  # noqa: E402
+from ragas import evaluate  # noqa: E402
+from ragas.metrics import (  # noqa: E402
     faithfulness,
     answer_relevancy,
     context_precision,
@@ -35,8 +36,8 @@ from ragas.metrics import (
 # Note: Newer ragas versions might want imports from ragas.metrics.collections
 # but we will keep these for now as they still work with warnings, 
 # or we can try to use the new ones if we want to be clean.
-from langchain_groq import ChatGroq
-from src.core.config import settings
+from langchain_groq import ChatGroq  # noqa: E402
+from src.core.config import settings  # noqa: E402
 
 # Load environment variables
 load_dotenv()
@@ -73,9 +74,10 @@ async def run_evaluation():
     for item in eval_questions:
         print(f"Mengevaluasi: {item['question']}")
         
-        # Jalankan workflow LangGraph
+        # Jalankan workflow LangGraph (thread terpisah per pertanyaan)
         inputs = {"user_input": item["question"]}
-        final_state = await app.ainvoke(inputs)
+        config = {"configurable": {"thread_id": f"ragas-{uuid.uuid4().hex}"}}
+        final_state = await app.ainvoke(inputs, config=config)
         
         # Ambil data yang dibutuhkan RAGAS
         answer = final_state.get("final_analysis", "")

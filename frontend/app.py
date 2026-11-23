@@ -10,7 +10,7 @@ st.set_page_config(page_title="NutriGraph AI", page_icon="🥗", layout="centere
 
 st.title("🥗 NutriGraph AI: agentic nutrition tracker")
 st.markdown("""
-Asisten AI ini menggunakan Langchain advanced RAG (Vector + BM25) dan LangGraph multi-agent workflow untuk menganalisis asupan nutrisi Anda 
+Asisten AI ini menggunakan Langchain advanced RAG (Vector + BM25) dan LangGraph agentic workflow untuk menganalisis asupan nutrisi Anda 
 berdasarkan input teks natural, gambar makanan, dan literatur jurnal medis.
 """)
 

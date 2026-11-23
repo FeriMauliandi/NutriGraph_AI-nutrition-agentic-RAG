@@ -32,11 +32,17 @@ Proyek ini dibangun sebagai demonstrasi **End-to-End AI Engineering** yang menca
 
 - 📸 **Multi-Modal Vision Recognition**: Identifikasi makanan langsung dari foto mengunakan Qwen Vision Language Model.
 - 🚦 **Agentic Intent Routing**: Otomatis membedakan apakah pengguna ingin mencatat makanan (*track_diet*) atau bertanya seputar kesehatan umum (*general_chat*).
-- 🔍 **Advanced Hybrid Retrieval**: Kombinasi `BM25Retriever` (kata kunci) + `ChromaDB` (vektor spasial) + `BAAI/bge-reranker-v2-m3` untuk hasil RAG paling akurat.
-- 🔁 **Self-Correction Mechanism**: Melakukan fallback pencarian istilah alternatif secara otomatis jika data nutrisi awal tidak ditemukan.
-- 💬 **Multi-turn Clarification**: Kemampuan bertanya balik jika data waktu makan atau porsi belum lengkap.
-- ⚡ **High Performance Caching**: Menggunakan `CacheBackedEmbeddings` dan `SQLiteCache` untuk respons cepat dan efisiensi kuota LLM.
-- 🧪 **Unit Tested**: Dilengkapi rangkaian pengujian otomatis dengan `pytest`.
+- 🧠 **Human-in-the-Loop**: Klarifikasi porsi/waktu memakai `interrupt()` dan dilanjutkan dengan `Command(resume=...)`, bukan memutus graph secara manual.
+- 🛠️ **Tool Calling + Parallel Fan-Out**: USDA diekspos sebagai `@tool`; satu lookup deterministik disusun per item lalu `Send` menjalankannya paralel. LLM planner sengaja tidak dipakai karena pengukuran menunjukkan akurasi sama dengan tambahan latensi.
+- ⚖️ **Portion-Aware USDA Matching**: Kandidat USDA diberi skor (kata kunci, kategori, tipe data) untuk menghindari salah match (mis. *egg white* untuk "telur"), dan porsi rumah tangga (`lembar`, `butir`, `porsi`, `gram`, `sdm`) dikonversi ke gram dengan asumsi yang ditampilkan ke pengguna.
+- 🔍 **Advanced Hybrid Retrieval**: Kombinasi `BM25Retriever` (kata kunci) + `ChromaDB` (vektor) + reranker `cohere/rerank-v3.5` via OpenRouter untuk hasil RAG paling akurat.
+- ☁️ **Cloud Embedding & Rerank**: Embedding `nvidia/nemotron-3.5-embed-8b:free` (4096 dimensi) dan reranker `cohere/rerank-v3.5`, keduanya lewat OpenRouter, sehingga deployment tidak membutuhkan `torch`/`sentence-transformers` maupun model HuggingFace lokal.
+- 🔁 **Self-Correction Mechanism**: Fallback pencarian sinonim otomatis dengan hint terstruktur (tanpa mencemari prompt pengguna).
+- ⚡ **High Performance Caching**: `CacheBackedEmbeddings` dan `SQLiteCache` untuk respons cepat dan efisiensi kuota LLM; retriever dimuat lazily.
+- 🛡️ **Reliability Layer**: Fallback model Groq, retry policy per node, `trim_messages`, dan guardrail anti prompt-injection untuk konteks eksternal.
+- 📦 **Structured Output**: Synthesizer mengembalikan `NutritionAnalysis` (total kalori/protein/karbo + rekomendasi) yang juga diekspos di API.
+- 💾 **Persistent Async Checkpointing**: `AsyncSqliteSaver` + retensi thread untuk mencegah database checkpoint membengkak.
+- 🧪 **Unit Tested**: 80+ test offline (interrupt/resume, tool, fan-out, reranker, embedding, porsi, node logic, API contract) dengan `pytest`.
 
 ---
 
@@ -48,43 +54,48 @@ Seluruh alur percakapan dan pengambilan keputusan diatur secara eksplisit menggu
                Input Pengguna / Foto Makanan
                              │
                              ▼
-                 🚦 Router Node (Intent)
-                             │
-             ┌───────────────┴───────────────┐
-             ▼                               ▼
-    [track_diet]                        [general_chat]
-             │                               │
-  🤖 Extraction Node                         │
-  (Structured Pydantic)                      │
-             │                               │
-             ▼                               │
-  ❓ Clarification Node                      │
-  (Check Porsi/Waktu)                        │
-             │                               │
-       ┌─────┴─────┐                         │
-       ▼           ▼                         │
-   [Lengkap]  [Butuh Info]                   │
-       │           │                         │
-       │           └──► 💬 Tanya User ──► END│
-       ▼                                     │
- 🌐 API Tool Node (USDA)                     │
-       │                                     │
-   ┌───┴───┐                                 │
-   ▼       ▼                                 │
- [Gagal] [Sukses]                            │
-   │       │                                 │
-   ▼       │                                 │
-🔄 Self-Correction                           │
-   │       │                                 │
-   └───────┼─────────────────────────────────┤
-           ▼                                 ▼
-    📚 RAG Node                       📚 Advanced RAG
-    (Hybrid Search)                   (MultiQuery + Reranker)
-           │                                 │
-           └────────────────┬────────────────┘
+                 🚦 intent_router
+                    │         │
+        [general_chat]       [track_diet]
+             │                │
+             ▼                ▼
+   📚 Advanced RAG      🤖 extraction
+   (MultiQuery +              │
+    Hybrid + Reranker)        ▼
+             │          ❓ clarification ◄──┐
+             │                │             │
+             │          interrupt()         │
+             │                │             │
+             │        Command(resume=...)   │
+             │                │             │
+             │         ┌──────┴──────┐      │
+             │         ▼             ▼      │
+             │   [butuh info]   [lengkap]   │
+             │         │             │      │
+             │         └── extraction ──────┘
+             │                       │
+             │                       ▼
+             │            🛠️ api_tool (deterministik)
+             │                       │
+             │              Send fan-out per item
+             │                       ▼
+             │            🌐 nutrition_tool × N
+             │                       │
+             │                       ▼
+             │                  📊 aggregate
+             │                  /          \
+             │            [gagal]        [sukses]
+             │               │              │
+             │               ▼              │
+             │        🔄 self_correction    │
+             │               │              │
+             │               └─► extraction │
+             │                              ▼
+             │                    📚 RAG (Hybrid Search)
+             │                              │
+             └──────────────┬───────────────┘
                             ▼
-                  🧠 Synthesizer Node
-                  (Analisis Gizi Akhir)
+                  🧠 synthesizer (NutritionAnalysis)
                             │
                             ▼
                            END
@@ -96,15 +107,17 @@ Seluruh alur percakapan dan pengambilan keputusan diatur secara eksplisit menggu
 
 | Komponen | Teknologi |
 |----------|-----------|
-| **Orchestration** | LangGraph, LangChain Classic |
-| **LLM & Vision** | Groq API (`openai/gpt-oss-20b`, `qwen/qwen3.8-27b`) |
-| **Vector DB** | ChromaDB |
-| **Embeddings** | `Qwen/Qwen3-Embedding-0.6B` (HuggingFace) |
-| **Reranker** | `BAAI/bge-reranker-v2-m3` |
-| **External API** | USDA FoodData Central API |
+| **Orchestration** | LangGraph 1.x (`StateGraph`, `Send`, `interrupt`, `RetryPolicy`) |
+| **LLM & Vision** | Groq API (`openai/gpt-oss-20b`, fallback `llama-3.3-70b-versatile`, `qwen/qwen3.8-27b`) |
+| **Tool Calling** | LangChain `@tool` + penyusunan lookup deterministik, dieksekusi paralel via `Send` |
+| **Checkpointing** | `AsyncSqliteSaver` + retensi thread |
+| **Vector DB** | ChromaDB (`langchain-chroma`), collection terpisah per model/dimensi |
+| **Embeddings** | `nvidia/nemotron-3.5-embed-8b:free` via OpenRouter (4096 dimensi, cached) |
+| **Reranker** | `cohere/rerank-v3.5` via OpenRouter `/rerank` (remote, tanpa model lokal) |
+| **External API** | USDA FoodData Central API (candidate scoring + konversi porsi) |
 | **Backend API** | FastAPI, Uvicorn, Pydantic v2 |
 | **Frontend UI** | Streamlit |
-| **Testing** | Pytest, Unittest.mock |
+| **Testing** | Pytest, `unittest.mock`, `InMemorySaver` |
 | **Containerization** | Docker, Docker Compose (Multi-Stage) |
 
 ---
@@ -119,27 +132,49 @@ NutriGraph_AI/
 │   └── app.py               # User Interface (Streamlit)
 ├── src/
 │   ├── agents/
-│   │   ├── graph.py         # Orkestrasi Alur LangGraph
-│   │   ├── nodes.py         # Fungsi Utama Setiap Node Agen
-│   │   ├── schemas.py       # Validasi Output Pydantic
-│   │   ├── state.py         # Definisi State Graph
-│   │   └── utils.py         # Helper Parsing Teks & Porsi
+│   │   ├── graph.py         # Orkestrasi LangGraph (retry, Send, interrupt)
+│   │   ├── nodes.py         # Node: extraction, clarification, lookup per item, RAG, synthesizer
+│   │   ├── schemas.py       # Validasi Pydantic + output terstruktur
+│   │   ├── state.py         # Definisi State Graph + reducer
+│   │   └── utils.py         # Helper parsing, trim history, guardrail konteks
 │   ├── core/
 │   │   └── config.py        # Pengaturan Centralized Envs
 │   ├── database/
-│   │   └── vector_store.py  # Inisialisasi Hybrid Search & Reranker
+│   │   ├── vector_store.py  # Hybrid Search (lazy + cache)
+│   │   ├── reranker.py      # Reranker OpenRouter (remote, fallback aman)
+│   │   └── checkpoints.py   # Retensi / prune checkpoint SQLite
 │   ├── tools/
-│   │   └── nutrition_api.py # Integrasi USDA API
+│   │   ├── nutrition_api.py # USDA API + LangChain tool + agregasi gizi
+│   │   └── portions.py      # Konversi porsi rumah tangga → gram
 │   └── utils/
-│       ├── embeddings.py    # Embedding Caching Engine
+│       ├── embeddings.py    # Embedding Caching Engine (lazy)
 │       └── loader.py        # Data Ingestion Loader (.pdf, .csv, web)
 ├── script/
 │   ├── ingest_data.py       # Script Pengisi Vector Database
-│   └── evaluate_ragas.py    # Evaluation Script RAGAS Framework
+│   ├── evaluate_ragas.py    # Evaluation Script RAGAS Framework
+│   ├── evaluate_tool_planner.py # Benchmark planner LLM vs lookup deterministik
+│   └── prune_checkpoints.py # Prune checkpoint lama
 ├── tests/
+│   ├── conftest.py          # Fixture & stub environment
 │   ├── test_utils.py        # Unit test fungsi parser & helper
 │   ├── test_schemas.py      # Unit test validasi schema Pydantic
-│   └── test_nutrition_api.py# Unit test API nutrisi (dengan Mocking)
+│   ├── test_prompt_utils.py # trim_messages & guardrail konteks
+│   ├── test_nutrition_api.py  # Unit test API nutrisi (dengan Mocking)
+│   ├── test_nutrition_tool.py # Unit test LangChain tool USDA
+│   ├── test_usda_matching.py  # Skor kandidat & validasi kategori USDA
+│   ├── test_portions.py       # Konversi porsi rumah tangga ke gram
+│   ├── test_reranker.py       # Unit test reranker OpenRouter
+│   ├── test_embeddings.py     # Unit test throttle/retry embedding Google
+│   ├── test_openrouter_embeddings.py # Unit test embedding OpenRouter
+│   ├── test_vector_store.py   # Collection & embedding function Chroma
+│   ├── test_interrupt_flow.py # Integration test interrupt/resume
+│   ├── test_nodes.py          # Unit test logika node (ekstraksi, agregasi, synthesizer)
+│   ├── test_send_fanout.py    # Fan-out paralel via Send
+│   ├── test_state_reducer.py  # Reducer hasil tool antar turn
+│   ├── test_checkpoints.py    # Retensi / prune checkpoint
+│   ├── test_api_interrupt.py  # End-to-end API + AsyncSqliteSaver
+│   ├── test_api.py            # Kontrak request/response API
+│   └── test_graph_flow.py     # Routing & kompilasi graph
 ├── data/                    # Penyimpanan cache & ChromaDB local
 ├── Dockerfile               # Multi-stage Docker build Backend
 ├── Dockerfile.frontend      # Docker build Frontend
@@ -180,7 +215,7 @@ Akses Layanan:
 
 ### Opsi B: Menjalankan Secara Lokal (Manual)
 
-**Prasyarat:** Python >= 3.10
+**Prasyarat:** Python >= 3.12
 
 ```bash
 # 1. Buat dan aktifkan virtual environment
@@ -208,6 +243,77 @@ streamlit run frontend/app.py
 
 ---
 
+## ⚙️ Konfigurasi Environment
+
+Semua variabel opsional memakai prefix `NUTRIGRAPH_` agar tidak bertabrakan dengan environment variable proyek lain di mesin yang sama:
+
+| Variabel | Default | Keterangan |
+|----------|---------|------------|
+| `GROQ_API_KEY` | — | Wajib, API key Groq |
+| `USDA_API_KEY` | — | Wajib, API key USDA FoodData Central |
+| `GOOGLE_API_KEY` | — | Opsional, hanya untuk `NUTRIGRAPH_EMBEDDING_PROVIDER=google` |
+| `OPENROUTER_API_KEY` | — | Wajib, dipakai embedding + reranker |
+| `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | Base URL API OpenRouter |
+| `NUTRIGRAPH_LLM_MODEL` | `openai/gpt-oss-20b` | Model LLM utama |
+| `NUTRIGRAPH_LLM_FALLBACK_MODEL` | `llama-3.3-70b-versatile` | Fallback bila model utama gagal |
+| `NUTRIGRAPH_VLM_MODEL` | `qwen/qwen3.8-27b` | Model vision untuk foto makanan |
+| `NUTRIGRAPH_EMBEDDING_PROVIDER` | `openrouter` | `openrouter` atau `google` |
+| `NUTRIGRAPH_OPENROUTER_EMBEDDING_MODEL` | `nvidia/nemotron-3.5-embed-8b:free` | Model embedding OpenRouter |
+| `NUTRIGRAPH_OPENROUTER_EMBEDDING_DIMENSIONS` | `4096` | Dimensi embedding (mengubah ini membuat collection baru) |
+| `NUTRIGRAPH_OPENROUTER_EMBEDDING_BATCH_SIZE` | `64` | Teks per request; besar = lebih sedikit request free tier |
+| `NUTRIGRAPH_OPENROUTER_EMBEDDING_DELAY` | `4` | Jeda antar request (detik), aman untuk limit ±20 req/menit |
+| `NUTRIGRAPH_OPENROUTER_EMBEDDING_TIMEOUT` | `60` | Timeout request embedding (detik) |
+| `NUTRIGRAPH_OPENROUTER_EMBEDDING_MAX_RETRIES` | `4` | Retry otomatis saat 429/5xx |
+| `NUTRIGRAPH_EMBEDDING_MODEL` | `models/gemini-embedding-001` | Model Google (hanya jika provider `google`) |
+| `NUTRIGRAPH_EMBEDDING_DIMENSIONS` | `768` | Dimensi Google (hanya jika provider `google`) |
+| `NUTRIGRAPH_RERANKER_MODEL` | `cohere/rerank-v3.5` | Model rerank OpenRouter |
+| `NUTRIGRAPH_RERANKER_TIMEOUT` | `15` | Timeout request rerank (detik) |
+| `NUTRIGRAPH_CHROMA_COLLECTION` | otomatis | Nama collection; default `nutrigraph_<model>_<dimensi>` |
+| `NUTRIGRAPH_MAX_HISTORY_TOKENS` | `3000` | Batas token riwayat percakapan |
+| `NUTRIGRAPH_MAX_CONTEXT_CHARS` | `6000` | Batas panjang konteks eksternal |
+| `NUTRIGRAPH_MAX_CLARIFICATION_ROUNDS` | `3` | Batas pertanyaan klarifikasi per sesi |
+| `NUTRIGRAPH_CHECKPOINT_KEEP_THREADS` | `200` | Jumlah thread checkpoint yang dipertahankan |
+| `NUTRIGRAPH_CHECKPOINT_DB_PATH` | `data/checkpoints/checkpoints.sqlite` | Lokasi database checkpoint |
+
+Checkpoint lama bisa dibersihkan manual tanpa menunggu startup:
+
+```bash
+python script/prune_checkpoints.py --keep 200
+```
+
+> **Penting saat mengganti model embedding:** nama collection Chroma diturunkan dari provider + model + dimensi. Beralih dari Qwen/Gemini ke `nvidia/nemotron-3.5-embed-8b:free` otomatis memakai collection baru (`nutrigraph_openrouter_nvidia_nemotron_3_5_embed_8b_free_4096`). Setelah perubahan ini, **wajib** jalankan ulang ingestion; vektor lama tidak kompatibel karena dimensi dan ruang vektornya berbeda:
+>
+> ```bash
+> python script/ingest_data.py
+> ```
+>
+> Ingestion mengirim 64 teks per request dengan jeda 4 detik (aman untuk limit ±20 request/menit model gratis OpenRouter). Korpus ±2.000–2.500 chunk hanya butuh ±30–40 request, jadi biasanya selesai dalam beberapa menit. Perlu diingat, akun OpenRouter tanpa kredit ($10) dibatasi ±50 request model gratis per hari; request yang sama tidak diulang karena hasil embedding di-cache di `data/cache/embeddings_store`.
+>
+> Jika `OPENROUTER_API_KEY` tidak tersedia, embedding tidak bisa dibangun (sama seperti reranker yang otomatis dilewati). Provider Google tetap tersedia dengan `NUTRIGRAPH_EMBEDDING_PROVIDER=google`.
+>
+> Catatan privasi: model gratis OpenRouter dapat menyimpan/log request sesuai kebijakan mereka. Korpus di proyek ini adalah literatur publik, tetapi pertanyaan pengguna juga di-embed saat runtime; untuk produksi dengan data sensitif, pertimbangkan model embedding berbayar/no-log.
+
+---
+
+## ⚖️ Keputusan Desain yang Diukur
+
+Salah satu fokus proyek ini adalah **menghapus kompleksitas yang tidak memberi nilai**, bukan menambah fitur. Contoh yang diukur memakai `script/evaluate_tool_planner.py` pada 12 item dengan kriteria kategori ketat:
+
+| Pendekatan | Match accuracy | Waktu penyusunan | Total rata-rata |
+|---|---|---|---|
+| LLM tool planner | 100% (12/12) | 0,67 s | 2,66 s |
+| Lookup deterministik | 100% (12/12) | 0 s | 2,00 s |
+
+**Keputusan:** planner LLM dihapus. Akurasi tidak berubah, satu LLM call dan satu failure mode hilang, dan latensi turun ±0,67 s per turn. Lookup tetap memakai `Send` untuk paralelisasi per item.
+
+Evaluasi yang sama juga menemukan dan memperbaiki salah-match kategori USDA (mis. *egg white* untuk "telur", *Tofu yogurt*, *Apple candied*, *Bread potato*, *Fish broth*). Benchmark dapat dijalankan ulang kapan saja:
+
+```bash
+python script/evaluate_tool_planner.py
+```
+
+---
+
 ## 🧪 Pengujian (Unit Testing)
 
 Project ini dilengkapi dengan rangkaian pengujian unit berbasis `pytest` yang mencakup validasi schema, fungsi parsing teks, serta simulasi API (*mocking*).
@@ -220,8 +326,25 @@ python -m pytest tests/ -v
 
 **Cakupan Test:**
 - `tests/test_utils.py`: Normalisasi nama makanan, pembersihan teks, ekstraksi porsi.
-- `tests/test_schemas.py`: Validasi tipe data dan struktur schema Pydantic.
+- `tests/test_schemas.py`: Validasi tipe data, `Literal` intent, fallback terjemahan.
 - `tests/test_nutrition_api.py`: Simulasi penanganan data API USDA & *error fallback*.
+- `tests/test_nutrition_tool.py`: LangChain `@tool`, quantity, fallback query, agregasi.
+- `tests/test_usda_matching.py`: Skor kandidat, penolakan *egg white*, pemilihan kandidat terbaik.
+- `tests/test_portions.py`: Konversi porsi (`lembar`, `butir`, `gram`, `sdm`) ke gram.
+- `tests/test_reranker.py`: Reranker OpenRouter (urutan skor, fallback saat API gagal).
+- `tests/test_embeddings.py`: Throttling batch, jeda, dan retry 429 embedding Google.
+- `tests/test_openrouter_embeddings.py`: Batching, urutan index, retry, dan limit harian OpenRouter.
+- `tests/test_vector_store.py`: Chroma memakai collection + embedding function yang benar.
+- `tests/test_nodes.py`: Fast-path ekstraksi, koreksi item, fan-out, agregasi, synthesizer.
+- `tests/test_interrupt_flow.py`: `interrupt()` → `Command(resume=...)` pada workflow asli.
+- `tests/test_send_fanout.py`: `Send` paralel per item dan penggabungan hasil.
+- `tests/test_state_reducer.py`: Reducer `tool_results` (dedup & buang turn lama).
+- `tests/test_checkpoints.py`: Prune checkpoint SQLite.
+- `tests/test_api_interrupt.py`: End-to-end FastAPI + `AsyncSqliteSaver` (LLM di-stub).
+- `tests/test_prompt_utils.py`: `trim_messages` dan guardrail `<untrusted_context>`.
+- `tests/test_api.py`: Kontrak request/response API tanpa memanggil LLM.
+
+Test berjalan offline (kecuali evaluasi RAGAS) sehingga aman dijalankan di CI. Cakupan saat ini ~74% (lihat `pytest --cov=src --cov=backend`).
 
 ---
 
@@ -259,12 +382,25 @@ python script/evaluate_ragas.py
 - **Response:**
   ```json
   {
-    "extracted_items": ["2x nasi goreng", "es teh"],
+    "extracted_items": ["2 porsi nasi goreng", "es teh"],
     "final_analysis": "Analisis Gizi: Total estimasi 550 Kalori...",
     "needs_clarification": false,
-    "clarification_question": ""
+    "clarification_question": "",
+    "analysis": {
+      "summary": "Asupan siang cukup tinggi karbohidrat.",
+      "total_calories": 550,
+      "total_protein_g": 18,
+      "total_carbs_g": 80,
+      "total_fat_g": 22,
+      "portion_notes": [
+        "2 porsi nasi goreng ≈ 300 g (asumsi 150 g/porsi)"
+      ],
+      "recommendations": ["Tambahkan sayur dan protein tanpa lemak."]
+    }
   }
   ```
+
+> **Catatan Human-in-the-Loop:** jika `needs_clarification` bernilai `true`, backend menyimpan state ter-*interrupt* di `AsyncSqliteSaver` untuk `session_id` tersebut. Kirim request berikutnya dengan `session_id` yang sama untuk melanjutkan (backend otomatis memanggil `Command(resume=...)`), tanpa perlu mengirim ulang seluruh riwayat.
 
 ---
 

@@ -1,6 +1,11 @@
 import re
 from typing import Any, Dict, List
-from langchain_core.messages import HumanMessage, AIMessage
+
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, trim_messages
+from langchain_core.messages.utils import count_tokens_approximately
+
+from src.core.config import settings
+from src.tools.portions import normalize_unit
 
 COMMON_TRANSLATIONS: Dict[str, str] = {
     "siomay": "steamed fish dumpling",
@@ -11,7 +16,8 @@ COMMON_TRANSLATIONS: Dict[str, str] = {
 }
 
 RE_PORTION = re.compile(
-    r"\b\d+\s*(porsi|piring|mangkuk|potong|gram|g|kg|gelas|buah|bungkus|sendok|sdm|sdt)\b"
+    r"\b\d+\s*(porsi|piring|mangkuk|potong|lembar|slice|butir|biji|gram|gr|g|kg|ml|ons|"
+    r"gelas|cangkir|buah|bungkus|batang|ekor|sendok|sdm|sdt|centong)\b"
     r"|\b(se)?(porsi|piring|mangkuk|gelas|bungkus|buah)\b", re.IGNORECASE)
 
 RE_TIME = re.compile(
@@ -29,6 +35,49 @@ RE_AFFIRMATIVE = re.compile(
 
 RE_NEGATIVE = re.compile(
     r"^\s*(tidak|nggak|enggak|bukan|no|salah|belum|kurang tepat)\s*[.!?]*\s*$", re.IGNORECASE)
+
+
+def trim_history(
+    messages: List[BaseMessage], max_tokens: int | None = None
+) -> List[BaseMessage]:
+    """Batasi riwayat percakapan agar prompt tidak melewati context window."""
+    if not messages:
+        return []
+    try:
+        return trim_messages(
+            messages,
+            max_tokens=max_tokens or settings.MAX_HISTORY_TOKENS,
+            token_counter=count_tokens_approximately,
+            strategy="last",
+            allow_partial=False,
+            start_on="human",
+            include_system=False,
+        )
+    except Exception:  # pragma: no cover - defensive fallback
+        return messages[-8:]
+
+
+def guarded_context(label: str, text: str) -> str:
+    """Bungkus konteks eksternal agar tidak diperlakukan sebagai instruksi."""
+    text = (text or "").strip()
+    if len(text) > settings.MAX_CONTEXT_CHARS:
+        text = text[: settings.MAX_CONTEXT_CHARS] + "\n...[dipotong]"
+    return f'<untrusted_context source="{label}">\n{text}\n</untrusted_context>'
+
+
+def format_items_for_prompt(items: List[Dict[str, Any]]) -> str:
+    labels = []
+    for item in items:
+        name = item.get("asli", "makanan")
+        quantity = float(item.get("quantity", 1) or 1)
+        unit = str(item.get("unit") or "").strip()
+        if unit:
+            labels.append(f"{quantity:g} {unit} {name}")
+        elif quantity > 1:
+            labels.append(f"{quantity:g}x {name}")
+        else:
+            labels.append(str(name))
+    return ", ".join(labels) if labels else "Tidak ada item"
 
 
 def source_labels(docs: List[Any], fallback: str) -> List[str]:
@@ -49,28 +98,37 @@ def normalize_extracted_items(items: List[Dict[str, Any]]) -> List[Dict[str, Any
         if not name or name in seen:
             continue
         seen.add(name)
+        unit = str(item.get("unit") or "").strip()
         result.append({
             "asli": name,
             "english": str(item.get("english", "")).strip().lower() or COMMON_TRANSLATIONS.get(name, name),
             "quantity": float(item.get("quantity", 1) or 1) if item.get("quantity") is not None else 1.0,
+            "unit": normalize_unit(unit) if unit else "",
         })
     return result
 
 
 def infer_item_quantities(user_input: str, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     text = user_input.lower()
+    unit_pattern = (
+        r"(butir|biji|buah|porsi|piring|mangkuk|potong|lembar|slice|slices|gelas|"
+        r"cangkir|gram|grams|gr|g|kg|ml|ons|sdm|sdt|sendok|bungkus|batang|ekor|centong)"
+    )
     for item in items:
         variants = [re.escape(item["asli"])]
         if item.get("english") and item["english"] != item["asli"]:
             variants.append(re.escape(item["english"]))
         for v in variants:
             for pat in [
-                rf"\b(\d+(?:[.,]\d+)?)\s*(?:butir|buah|porsi|sdm|sdt|gram|g|potong|lembar|sendok)?\s*{v}\b",
+                rf"\b(\d+(?:[.,]\d+)?)\s*{unit_pattern}?\s*{v}\b",
+                rf"\b{v}\s*(?:sebanyak\s*)?(\d+(?:[.,]\d+)?)\s*{unit_pattern}\b",
                 rf"\b{v}\s*(?:sebanyak\s*)?(\d+(?:[.,]\d+)?)\b",
             ]:
                 m = re.search(pat, text)
                 if m:
-                    item["quantity"] = max(float(m.group(1).replace(",", ".")), 1.0)
+                    item["quantity"] = max(float(m.group(1).replace(",", ".")), 0.01)
+                    if m.lastindex and m.lastindex >= 2 and m.group(2):
+                        item["unit"] = normalize_unit(m.group(2))
                     break
     return items
 
@@ -84,7 +142,12 @@ def likely_clarification_only(text: str) -> bool:
 
 
 def fallback_extract_items(user_input: str) -> List[Dict[str, Any]]:
-    text = re.sub(r"\b\d+\s*(porsi|piring|mangkuk|potong|gram|gelas|buah|bungkus)\b", "", user_input.lower())
+    text = re.sub(
+        r"\b\d+\s*(porsi|piring|mangkuk|potong|lembar|slice|butir|biji|gram|gr|g|kg|ml|"
+        r"ons|gelas|cangkir|buah|bungkus|batang|ekor|sendok|sdm|sdt|centong)\b",
+        "",
+        user_input.lower(),
+    )
     text = re.sub(r"\b(saya|aku|makan|minum|isinya|isi|dengan|detail|tambahan|porsi)\b", "", text)
     items = []
     for part in re.split(r",|\bdan\b|\+|/", text):

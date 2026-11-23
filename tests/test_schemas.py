@@ -30,3 +30,14 @@ def test_buat_item_makanan():
 
     assert makanan.asli == "nasi goreng"
     assert makanan.english == "fried rice"
+
+
+def test_intent_tidak_valid_ditolak():
+    with pytest.raises(ValidationError):
+        IntentClassification(intent="tanya_dong")
+
+
+def test_food_item_mengisi_english_otomatis():
+    makanan = FoodItem(asli="tempe")
+    assert makanan.english == "tempe"
+

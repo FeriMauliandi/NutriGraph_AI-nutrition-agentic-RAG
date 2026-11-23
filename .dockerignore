@@ -25,6 +25,7 @@ ENV/
 # Local cache & vector store (mounted via volume)
 data/chroma_db/
 data/cache/
+data/checkpoints/
 script/.cache/
 .cache/
 

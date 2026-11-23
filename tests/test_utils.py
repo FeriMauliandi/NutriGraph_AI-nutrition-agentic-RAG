@@ -64,6 +64,21 @@ def test_baca_jumlah_porsi():
 
     # Porsi harus otomatis berubah jadi 2
     assert hasil[0]["quantity"] == 2.0
+    assert hasil[0]["unit"] == "porsi"
+
+
+def test_baca_satuan_lembar_dan_gram():
+    roti = infer_item_quantities(
+        "2 lembar roti bakar", [{"asli": "roti bakar", "english": "toast"}]
+    )
+    nasi = infer_item_quantities(
+        "150 gram nasi putih", [{"asli": "nasi putih", "english": "white rice"}]
+    )
+
+    assert roti[0]["quantity"] == 2.0
+    assert roti[0]["unit"] == "lembar"
+    assert nasi[0]["quantity"] == 150.0
+    assert nasi[0]["unit"] == "gram"
 
 
 # TEST 5: Cek ekstraksi darurat jika AI gagal (fallback)
