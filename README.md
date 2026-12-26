@@ -20,7 +20,7 @@
 **NutriGraph AI** adalah aplikasi pelacak nutrisi otonom cerdas berbasis *Agentic Workflow*. Berbeda dari kalkulator kalori konvensional, NutriGraph AI bertindak sebagai **konsultan gizi AI mandiri** yang mampu:
 
 1. **Menganalisis Teks & Foto Makanan**: Mengintegrasikan Vision Language Model (VLM) untuk membaca foto makanan atau input bahasa alami dalam Bahasa Indonesia.
-2. **Pengambilan Data Nutrisi Otonom**: Mengakses API nutrisi global (USDA FoodData Central) dengan otomatis menangani penerjemahan istilah makanan lokal.
+2. **Pengambilan Data Nutrisi Otonom**: Memakai database makanan Indonesia lebih dulu, lalu USDA FoodData Central sebagai fallback per item.
 3. **RAG Literatur Medis**: Menggali literatur kesehatan dari database lokal menggunakan teknik *Hybrid Search* (BM25 + Vector) dan *Cross-Encoder Reranking*.
 4. **Self-Correction & Klarifikasi Multiturn**: Meminta klarifikasi jika porsi/waktu makan kurang, serta melakukan retry otomatis (*self-correction*) jika API nutrisi gagal.
 
@@ -33,7 +33,9 @@ Proyek ini dibangun sebagai demonstrasi **End-to-End AI Engineering** yang menca
 - 📸 **Multi-Modal Vision Recognition**: Identifikasi makanan langsung dari foto mengunakan Qwen Vision Language Model.
 - 🚦 **Agentic Intent Routing**: Otomatis membedakan apakah pengguna ingin mencatat makanan (*track_diet*) atau bertanya seputar kesehatan umum (*general_chat*).
 - 🧠 **Human-in-the-Loop**: Klarifikasi porsi/waktu memakai `interrupt()` dan dilanjutkan dengan `Command(resume=...)`, bukan memutus graph secara manual.
-- 🛠️ **Tool Calling + Parallel Fan-Out**: USDA diekspos sebagai `@tool`; satu lookup deterministik disusun per item lalu `Send` menjalankannya paralel. LLM planner sengaja tidak dipakai karena pengukuran menunjukkan akurasi sama dengan tambahan latensi.
+- 🛠️ **Tool Calling + Parallel Fan-Out**: Lookup gizi diekspos sebagai `@tool`; satu lookup deterministik disusun per item lalu `Send` menjalankannya paralel. LLM planner sengaja tidak dipakai karena pengukuran menunjukkan akurasi sama dengan tambahan latensi.
+- 🇮🇩 **Local-First Nutrition Lookup**: Tiap item dicari di `nutrition.csv` (nama persis → alias → fuzzy per kata), lalu ke USDA. Baris yang kalorinya tidak cocok dengan makronya atau bernilai bahan kering dilewati.
+- 🧮 **Angka Dihitung Kode**: LLM hanya menulis narasi; rincian dan total gizi berasal dari hasil lookup.
 - ⚖️ **Portion-Aware USDA Matching**: Kandidat USDA diberi skor (kata kunci, kategori, tipe data) untuk menghindari salah match (mis. *egg white* untuk "telur"), dan porsi rumah tangga (`lembar`, `butir`, `porsi`, `gram`, `sdm`) dikonversi ke gram dengan asumsi yang ditampilkan ke pengguna.
 - 🔍 **Advanced Hybrid Retrieval**: Kombinasi `BM25Retriever` (kata kunci) + `ChromaDB` (vektor) + reranker `cohere/rerank-v3.5` via OpenRouter untuk hasil RAG paling akurat.
 - ☁️ **Cloud Embedding & Rerank**: Embedding `nvidia/nemotron-3.5-embed-8b:free` (4096 dimensi) dan reranker `cohere/rerank-v3.5`, keduanya lewat OpenRouter, sehingga deployment tidak membutuhkan `torch`/`sentence-transformers` maupun model HuggingFace lokal.
@@ -42,7 +44,7 @@ Proyek ini dibangun sebagai demonstrasi **End-to-End AI Engineering** yang menca
 - 🛡️ **Reliability Layer**: Fallback model Groq, retry policy per node, `trim_messages`, dan guardrail anti prompt-injection untuk konteks eksternal.
 - 📦 **Structured Output**: Synthesizer mengembalikan `NutritionAnalysis` (total kalori/protein/karbo + rekomendasi) yang juga diekspos di API.
 - 💾 **Persistent Async Checkpointing**: `AsyncSqliteSaver` + retensi thread untuk mencegah database checkpoint membengkak.
-- 🧪 **Unit Tested**: 80+ test offline (interrupt/resume, tool, fan-out, reranker, embedding, porsi, node logic, API contract) dengan `pytest`.
+- 🧪 **Unit Tested**: 100+ test offline (interrupt/resume, tool, fan-out, reranker, embedding, porsi, node logic, API contract) dengan `pytest`.
 
 ---
 
@@ -145,6 +147,7 @@ NutriGraph_AI/
 │   │   └── checkpoints.py   # Retensi / prune checkpoint SQLite
 │   ├── tools/
 │   │   ├── nutrition_api.py # USDA API + LangChain tool + agregasi gizi
+│   │   ├── local_nutrition.py # Lookup nutrition.csv + cek kewajaran data
 │   │   └── portions.py      # Konversi porsi rumah tangga → gram
 │   └── utils/
 │       ├── embeddings.py    # Embedding Caching Engine (lazy)
@@ -152,6 +155,7 @@ NutriGraph_AI/
 ├── script/
 │   ├── ingest_data.py       # Script Pengisi Vector Database
 │   ├── evaluate_ragas.py    # Evaluation Script RAGAS Framework
+│   ├── evaluate_local_lookup.py # Pilih & ukur ambang fuzzy match CSV
 │   ├── evaluate_tool_planner.py # Benchmark planner LLM vs lookup deterministik
 │   └── prune_checkpoints.py # Prune checkpoint lama
 ├── tests/
@@ -161,6 +165,7 @@ NutriGraph_AI/
 │   ├── test_prompt_utils.py # trim_messages & guardrail konteks
 │   ├── test_nutrition_api.py  # Unit test API nutrisi (dengan Mocking)
 │   ├── test_nutrition_tool.py # Unit test LangChain tool USDA
+│   ├── test_local_nutrition.py # Lookup lokal, cek data & fallback USDA
 │   ├── test_usda_matching.py  # Skor kandidat & validasi kategori USDA
 │   ├── test_portions.py       # Konversi porsi rumah tangga ke gram
 │   ├── test_reranker.py       # Unit test reranker OpenRouter
@@ -273,6 +278,8 @@ Semua variabel opsional memakai prefix `NUTRIGRAPH_` agar tidak bertabrakan deng
 | `NUTRIGRAPH_MAX_CONTEXT_CHARS` | `6000` | Batas panjang konteks eksternal |
 | `NUTRIGRAPH_MAX_CLARIFICATION_ROUNDS` | `3` | Batas pertanyaan klarifikasi per sesi |
 | `NUTRIGRAPH_CHECKPOINT_KEEP_THREADS` | `200` | Jumlah thread checkpoint yang dipertahankan |
+| `NUTRIGRAPH_NUTRITION_CSV_PATH` | `data/nutrition.csv` | Database makanan lokal (per 100 g) |
+| `NUTRIGRAPH_LOCAL_FUZZY_THRESHOLD` | `0.8` | Kemiripan minimum fuzzy match ke CSV |
 | `NUTRIGRAPH_CHECKPOINT_DB_PATH` | `data/checkpoints/checkpoints.sqlite` | Lokasi database checkpoint |
 
 Checkpoint lama bisa dibersihkan manual tanpa menunggu startup:
@@ -312,6 +319,12 @@ Evaluasi yang sama juga menemukan dan memperbaiki salah-match kategori USDA (mis
 python script/evaluate_tool_planner.py
 ```
 
+**Ambang fuzzy match database lokal** dipilih di data DEV lalu diukur di data TEST terpisah (salah ketik + makanan yang memang tidak ada di CSV). Pada ambang 0,8: 10/11 nama dikenali dan 0 salah cocok dari 28 kasus TEST. Set ini kecil dan dibuat manual, jadi bacalah sebagai uji kewajaran, bukan akurasi produksi.
+
+```bash
+python script/evaluate_local_lookup.py
+```
+
 ---
 
 ## 🧪 Pengujian (Unit Testing)
@@ -329,6 +342,7 @@ python -m pytest tests/ -v
 - `tests/test_schemas.py`: Validasi tipe data, `Literal` intent, fallback terjemahan.
 - `tests/test_nutrition_api.py`: Simulasi penanganan data API USDA & *error fallback*.
 - `tests/test_nutrition_tool.py`: LangChain `@tool`, quantity, fallback query, agregasi.
+- `tests/test_local_nutrition.py`: Pencocokan CSV, penolakan data janggal, fallback USDA per item.
 - `tests/test_usda_matching.py`: Skor kandidat, penolakan *egg white*, pemilihan kandidat terbaik.
 - `tests/test_portions.py`: Konversi porsi (`lembar`, `butir`, `gram`, `sdm`) ke gram.
 - `tests/test_reranker.py`: Reranker OpenRouter (urutan skor, fallback saat API gagal).

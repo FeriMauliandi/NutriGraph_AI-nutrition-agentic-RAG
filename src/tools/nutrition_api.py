@@ -8,12 +8,20 @@ import requests
 from langchain_core.tools import tool
 
 from src.core.config import settings
+from src.tools.local_nutrition import LOCAL_SOURCE, find_local_food
 from src.tools.portions import resolve_portion
 
 logger = logging.getLogger(__name__)
 
 USDA_SEARCH_URL = "https://api.nal.usda.gov/fdc/v1/foods/search"
 USDA_BASIS_NOTE = "nilai USDA per 100 g"
+LOCAL_BASIS_NOTE = "nilai database lokal per 100 g"
+
+# Label sumber yang ditampilkan ke pengguna.
+SOURCE_LABELS = {
+    "USDA": "USDA FoodData Central API",
+    LOCAL_SOURCE: "Database makanan lokal (nutrition.csv)",
+}
 
 # ---------------------------------------------------------------------------
 # Pencocokan kandidat USDA
@@ -375,6 +383,63 @@ def usda_food_lookup(
     )
 
 
+@tool
+def nutrition_lookup(
+    food_name: str,
+    quantity: float = 1.0,
+    unit: str = "",
+    indonesian_name: str = "",
+) -> str:
+    """Cari gizi satu makanan: database lokal dulu, USDA hanya bila tidak ada.
+
+    Semua nilai satu item berasal dari satu sumber (tidak dirata-rata), karena
+    bahan dan cara masak antar-database bisa berbeda. Format JSON sama dengan
+    `usda_food_lookup`.
+    """
+    local = find_local_food(indonesian_name or food_name)
+    if local is None:
+        return usda_food_lookup.invoke(
+            {
+                "food_name": food_name,
+                "quantity": quantity,
+                "unit": unit,
+                "indonesian_name": indonesian_name,
+            }
+        )
+
+    quantity = max(float(quantity or 1.0), 0.01)
+    display_name = (indonesian_name or food_name).strip()
+    grams, normalized_unit, portion_note = resolve_portion(
+        f"{display_name} {food_name}", quantity, unit, display_name
+    )
+    factor = grams / 100.0
+    return json.dumps(
+        {
+            **local,
+            "item": display_name,
+            "query": display_name,
+            "quantity": quantity,
+            "unit": normalized_unit,
+            "grams": grams,
+            "portion_note": portion_note,
+            **{key: round(local[key] * factor, 2) for key in ("cal", "pro", "car", "fat")},
+            "basis": f"{LOCAL_BASIS_NOTE}; {portion_note}",
+        },
+        ensure_ascii=False,
+    )
+
+
+def nutrition_source_labels(results: List[Dict[str, Any]]) -> List[str]:
+    """Sumber yang benar-benar dipakai, tanpa duplikat."""
+    return list(
+        dict.fromkeys(
+            SOURCE_LABELS.get(str(r.get("source")), str(r.get("source") or "USDA"))
+            for r in results
+            if r.get("found")
+        )
+    )
+
+
 NUTRITION_TOOLS = [usda_food_lookup]
 
 
@@ -433,7 +498,7 @@ def summarize_nutrition_results(
             labels.append(f"{label} (Tidak ditemukan)")
 
     if total_fat is None:
-        fat_text = "Lemak tidak tersedia (data USDA tidak lengkap)"
+        fat_text = "Lemak tidak tersedia (data sumber tidak lengkap)"
     elif fat_missing_items:
         fat_text = (
             f"{total_fat:.1f}g Lemak "
@@ -449,7 +514,7 @@ def summarize_nutrition_results(
         f"Estimasi Total: {total_calories:.1f} Kalori, "
         f"{total_protein:.1f}g Protein, {total_carbs:.1f}g Karbohidrat, "
         f"{fat_text}. "
-        f"Catatan basis: {USDA_BASIS_NOTE}."
+        "Catatan basis: nilai sumber per 100 g."
     )
 
     return {
@@ -470,7 +535,7 @@ def summarize_nutrition_results(
 
 def fetch_combined_nutrition_data(items_data: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Path non-graph (dipakai test/backward compatibility)."""
-    logger.info("Mencari nutrisi untuk %s item via USDA", len(items_data))
+    logger.info("Mencari nutrisi untuk %s item", len(items_data))
     results: List[Dict[str, Any]] = []
 
     for item_dict in items_data:
@@ -485,7 +550,7 @@ def fetch_combined_nutrition_data(items_data: List[Dict[str, Any]]) -> Dict[str,
             quantity = max(float(item_dict.get("quantity", 1) or 1), 0.01)
             unit = str(item_dict.get("unit") or "")
 
-        raw = usda_food_lookup.invoke(
+        raw = nutrition_lookup.invoke(
             {
                 "food_name": name_english or name_asli,
                 "quantity": quantity,
