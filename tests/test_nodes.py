@@ -4,7 +4,8 @@ from langchain_core.runnables import RunnableLambda
 from langgraph.types import Send
 
 import src.agents.nodes as nodes
-from src.agents.schemas import NutritionAnalysis, NutritionItem
+from src.agents.schemas import ExtractionResult, FoodItem, NutritionNarrative
+from src.tools.nutrition_api import summarize_nutrition_results
 
 
 def _base_state(**overrides):
@@ -209,7 +210,7 @@ def test_nutrition_tool_node_menangani_error_tool(monkeypatch):
         def invoke(self, args):
             raise RuntimeError("USDA down")
 
-    monkeypatch.setattr(nodes, "usda_food_lookup", BrokenTool())
+    monkeypatch.setattr(nodes, "nutrition_lookup", BrokenTool())
 
     result = nodes.nutrition_tool_node(
         {
@@ -322,46 +323,108 @@ def test_rag_node_menggabungkan_literatur(monkeypatch):
     assert result["literature_sources"] == ["jurnal.pdf"]
 
 
-def test_synthesizer_menghasilkan_analysis_terstruktur(monkeypatch):
-    analysis = NutritionAnalysis(
-        summary="asupan cukup",
-        items=[
-            NutritionItem(
-                name="Tempe",
-                quantity=1,
-                calories=192,
-                protein_g=20,
-                carbs_g=7,
-                fat_g=12,
+def _nutrition(*rows):
+    base = {"quantity": 1.0, "unit": "porsi", "grams": 100.0, "source": "USDA"}
+    return summarize_nutrition_results([{**base, **row} for row in rows])
+
+
+TEMPE = {"item": "tempe", "found": True, "cal": 192, "pro": 20, "car": 7, "fat": 12}
+GAGAL = {"item": "seblak", "found": False, "cal": 0.0, "pro": 0.0, "car": 0.0, "fat": None}
+
+
+def test_synthesizer_memakai_angka_hitungan_bukan_dari_llm(monkeypatch):
+    schemas = []
+
+    def fake_structured(schema):
+        schemas.append(schema)
+        return RunnableLambda(
+            lambda _: NutritionNarrative(
+                summary="asupan cukup",
+                assessment="protein tinggi",
+                recommendations=["tambah sayur"],
             )
-        ],
-        total_calories=192,
-        total_protein_g=20,
-        total_carbs_g=7,
-        total_fat_g=12,
-        assessment="protein tinggi",
-        recommendations=["tambah sayur"],
-    )
-    monkeypatch.setattr(
-        nodes,
-        "structured_llm",
-        lambda schema: RunnableLambda(lambda _: analysis),
-    )
+        )
+
+    monkeypatch.setattr(nodes, "structured_llm", fake_structured)
 
     result = nodes.synthesizer_node(
         _base_state(
-            user_input="saya makan tempe",
-            extracted_items=[{"asli": "tempe", "quantity": 1.0}],
-            nutrition_data={"summary": "stub", "total_calories": 192},
+            user_input="saya makan tempe dan seblak",
+            extracted_items=[{"asli": "tempe"}, {"asli": "seblak"}],
+            nutrition_data=_nutrition(TEMPE, GAGAL),
             nutrition_sources=["USDA FoodData Central API"],
         )
     )
 
+    # Skema yang diisi LLM tidak punya field angka sama sekali.
+    assert not any("total" in field for field in schemas[0].model_fields)
     assert result["analysis"]["total_calories"] == 192
     assert result["analysis"]["total_fat_g"] == 12
+    assert result["analysis"]["items"][1]["calories"] is None
+    text = result["final_analysis"]
+    assert "**Total:** 192.0 kkal" in text
+    assert "lemak 12.0 g" in text
+    assert "seblak (100 g) — data tidak ditemukan" in text
+    assert "Total belum termasuk: seblak" in text
+    assert "tambah sayur" in text
+    assert "USDA FoodData Central API" in text
+
+
+def test_synthesizer_fallback_teks_tetap_menampilkan_angka_hitungan(monkeypatch):
+    def boom(schema):
+        raise RuntimeError("structured output gagal")
+
+    monkeypatch.setattr(nodes, "structured_llm", boom)
+    monkeypatch.setattr(nodes, "text_llm", lambda: _fake_llm("narasi"))
+
+    result = nodes.synthesizer_node(
+        _base_state(user_input="saya makan tempe", nutrition_data=_nutrition(TEMPE))
+    )
+
+    assert result["analysis"]["total_calories"] == 192
     assert "**Total:** 192.0 kkal" in result["final_analysis"]
-    assert "lemak 12.0 g" in result["final_analysis"]
-    assert "USDA FoodData Central API" in result["final_analysis"]
+    assert "**Penilaian:**" not in result["final_analysis"]
+
+
+def test_retry_foto_tidak_memanggil_vlm_atau_konfirmasi_ulang(monkeypatch):
+    class ForbiddenVLM:
+        def with_structured_output(self, schema):
+            raise AssertionError("VLM tidak boleh dipanggil saat retry")
+
+    monkeypatch.setattr(nodes, "vlm", ForbiddenVLM())
+    monkeypatch.setattr(
+        nodes,
+        "structured_llm",
+        lambda schema: RunnableLambda(
+            lambda _: ExtractionResult(
+                items=[
+                    FoodItem(asli="seblak", english="spicy wet crackers", quantity=9),
+                    FoodItem(asli="nasi", english="jangan dipakai"),
+                ]
+            )
+        ),
+    )
+    state = _base_state(
+        user_input="makan siang",
+        image_data="abc",
+        detected_from_image=True,
+        image_items_confirmed=True,
+        extracted_items=[
+            {"asli": "seblak", "english": "seblak", "quantity": 2.0, "unit": "mangkuk"},
+            {"asli": "nasi", "english": "rice", "quantity": 1.0, "unit": "porsi"},
+        ],
+        failed_items=["seblak"],
+    )
+
+    state.update(nodes.self_correction_node(state))
+    state.update(nodes.extraction_node(state))
+
+    assert state["extracted_items"] == [
+        {"asli": "seblak", "english": "spicy wet crackers", "quantity": 2.0, "unit": "mangkuk"},
+        {"asli": "nasi", "english": "rice", "quantity": 1.0, "unit": "porsi"},
+    ]
+    assert state["retry_hint"] == ""
+    assert nodes._next_clarification(state) == (None, "")
 
 
 def test_synthesizer_fallback_ke_teks_biasa(monkeypatch):

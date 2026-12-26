@@ -41,6 +41,12 @@ class Settings:
         os.path.join(BASE_DIR, "data", "checkpoints", "checkpoints.sqlite"),
     )
     CACHE_DIR = _env("CACHE_DIR", os.path.join(BASE_DIR, "data", "cache"))
+    NUTRITION_CSV_PATH = _env(
+        "NUTRITION_CSV_PATH", os.path.join(BASE_DIR, "data", "nutrition.csv")
+    )
+
+    # Kemiripan minimum (0-1) fuzzy match ke CSV; lihat script/evaluate_local_lookup.py
+    LOCAL_FUZZY_THRESHOLD = float(_env("LOCAL_FUZZY_THRESHOLD", "0.8") or 0.8)
 
     # Konfigurasi LLM
     LLM_MODEL = _env("LLM_MODEL", "openai/gpt-oss-20b")

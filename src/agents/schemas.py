@@ -66,8 +66,16 @@ class NutritionItem(BaseModel):
     source: Optional[str] = None
 
 
+class NutritionNarrative(BaseModel):
+    """Bagian yang ditulis LLM. Sengaja tanpa angka gizi: angka dihitung kode."""
+
+    summary: str = Field(description="Ringkasan singkat hasil analisis gizi")
+    assessment: str = Field(description="Penilaian apakah asupan sudah ideal")
+    recommendations: List[str] = Field(default_factory=list)
+
+
 class NutritionAnalysis(BaseModel):
-    """Output terstruktur dari synthesizer agar bisa dikonsumsi API/UI."""
+    """Output terstruktur untuk API/UI: narasi LLM + angka hasil hitungan kode."""
 
     summary: str = Field(description="Ringkasan singkat hasil analisis gizi")
     items: List[NutritionItem] = Field(default_factory=list)
